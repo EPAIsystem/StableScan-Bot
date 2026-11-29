@@ -215,9 +215,9 @@ function getTrailMode(atrResult) {
   return TRAIL_MODES.normal;
 }
 
-// RSI direction — was RSI below 40 recently, and is it now rising?
-// Checks the last `lookback` candles for a dip below 40 followed by a rise
-function checkRsiRecovery(candles, period = RSI_PERIOD, lookback = 5) {
+// RSI direction — was RSI below 45 recently, and is it now rising?
+// Checks the last `lookback` candles for a dip below 45 followed by a rise
+function checkRsiRecovery(candles, period = RSI_PERIOD, lookback = 10) {
   if (candles.length < period + lookback + 2) return false;
   // Compute RSI for each of the last `lookback+1` candles
   const rsiSeries = [];
@@ -225,8 +225,8 @@ function checkRsiRecovery(candles, period = RSI_PERIOD, lookback = 5) {
     const slice = candles.slice(0, candles.length - offset);
     rsiSeries.push(computeRSI(slice, period));
   }
-  // Check: any reading below 40 in the window, and current RSI > previous RSI
-  const hadDip    = rsiSeries.slice(0, -1).some(r => r !== null && r < 40);
+  // Check: any reading below 45 in the window, and current RSI > previous RSI
+  const hadDip    = rsiSeries.slice(0, -1).some(r => r !== null && r < 45);
   const curRSI    = rsiSeries[rsiSeries.length - 1];
   const prevRSI   = rsiSeries[rsiSeries.length - 2];
   const isRising  = curRSI !== null && prevRSI !== null && curRSI > prevRSI;
@@ -260,13 +260,16 @@ const BOT_CHAT_LINK = 'https://t.me/StableScanBot_bot';
 //
 // Gate 1: Price above 50 EMA         (macro uptrend confirmed)
 // Gate 2: Higher highs + higher lows  (swing structure intact)
-// Gate 3: Price in 25–50% of swing range (deep pullback, near the floor)
-// Gate 4: RSI dipped below 40 recently AND now rising (momentum turning up)
+// Gate 3: Price in 15–60% of swing range (pullback)
+// Gate 4: RSI dipped below 45 in last 10 candles AND now rising
 // Gate 5: Last closed candle is green  (price action confirmation)
 // ══════════════════════════════════════════════════════════════════════════════
 async function scanPair(symbol) {
-  const candles = await fetchCandles(symbol, '1h', CANDLE_LIMIT);
-  if (candles.length < EMA_PERIOD + 10) return null;
+  // Binance returns the still-forming candle last; signals use closed candles only
+  const all     = await fetchCandles(symbol, '1h', CANDLE_LIMIT + 1);
+  const candles = all.filter(c => c.ts + 3600000 <= Date.now());
+  if (candles.length < EMA_PERIOD + 10) return { symbol, blocked: 'not enough candle data' };
+  const livePrice = all[all.length - 1].close;
 
   const price     = candles[candles.length - 1].close;
   const ema50     = computeEMA(candles, EMA_PERIOD);
@@ -278,13 +281,13 @@ async function scanPair(symbol) {
   // Gate 1: price above 50 EMA — uptrend confirmed
   if (!ema50 || price < ema50) {
     console.log(`[SCAN] ${symbol} — below 50 EMA ($${fp(price,symbol)} < $${fp(ema50,symbol)})`);
-    return null;
+    return { symbol, blocked: `Gate 1: below 50 EMA` };
   }
 
   // Gate 2: higher highs + higher lows swing structure
   if (highs.length < 2 || lows.length < 2) {
     console.log(`[SCAN] ${symbol} — not enough swing points (${highs.length}H ${lows.length}L)`);
-    return null;
+    return { symbol, blocked: `Gate 2: not enough swing points` };
   }
   const lastHigh = highs[highs.length - 1].price;
   const prevHigh = highs[highs.length - 2].price;
@@ -293,46 +296,52 @@ async function scanPair(symbol) {
 
   if (lastHigh <= prevHigh) {
     console.log(`[SCAN] ${symbol} — lower high ($${fp(lastHigh,symbol)} ≤ $${fp(prevHigh,symbol)})`);
-    return null;
+    return { symbol, blocked: `Gate 2: lower high` };
   }
   if (lastLow <= prevLow) {
     console.log(`[SCAN] ${symbol} — lower low ($${fp(lastLow,symbol)} ≤ $${fp(prevLow,symbol)})`);
-    return null;
+    return { symbol, blocked: `Gate 2: lower low` };
   }
 
-  // Gate 3: price in 25–50% of swing range (deep pullback, near the floor)
+  // Gate 3: price in 15–60% of swing range (pullback)
   const swingRange = lastHigh - lastLow;
   const rangePos   = swingRange > 0 ? (price - lastLow) / swingRange : 1;
-  if (rangePos > 0.50) {
-    console.log(`[SCAN] ${symbol} — price at ${(rangePos*100).toFixed(0)}% of range, above 50% — too high`);
-    return null;
+  if (rangePos > 0.60) {
+    console.log(`[SCAN] ${symbol} — price at ${(rangePos*100).toFixed(0)}% of range, above 60% — too high`);
+    return { symbol, blocked: `Gate 3: ${(rangePos*100).toFixed(0)}% of range (max 60%)` };
   }
-  if (rangePos < 0.25) {
-    console.log(`[SCAN] ${symbol} — price at ${(rangePos*100).toFixed(0)}% of range, below 25% — structure may be breaking`);
-    return null;
+  if (rangePos < 0.15) {
+    console.log(`[SCAN] ${symbol} — price at ${(rangePos*100).toFixed(0)}% of range, below 15% — structure may be breaking`);
+    return { symbol, blocked: `Gate 3: ${(rangePos*100).toFixed(0)}% of range (min 15%)` };
   }
   if (price < lastLow * 1.002) {
     console.log(`[SCAN] ${symbol} — price at/below last swing low — structure broken`);
-    return null;
+    return { symbol, blocked: `Gate 3: at/below last swing low` };
   }
 
-  // Gate 4: RSI recovery — dipped below 40 within last 5 candles, now rising
-  const rsiRecovered = checkRsiRecovery(candles, RSI_PERIOD, 5);
+  // Gate 4: RSI recovery — dipped below 45 within last 10 candles, now rising
+  const rsiRecovered = checkRsiRecovery(candles, RSI_PERIOD, 10);
   if (!rsiRecovered) {
     console.log(`[SCAN] ${symbol} — RSI not recovering from oversold (RSI=${rsi?.toFixed(1)})`);
-    return null;
+    return { symbol, blocked: `Gate 4: no RSI recovery (RSI ${rsi?.toFixed(1)})` };
   }
 
   // Gate 5: last closed candle is green (bullish close)
   const isGreenCandle = lastCandle.close > lastCandle.open;
   if (!isGreenCandle) {
     console.log(`[SCAN] ${symbol} — last candle is red (open=${fp(lastCandle.open,symbol)} close=${fp(lastCandle.close,symbol)})`);
-    return null;
+    return { symbol, blocked: `Gate 5: last closed candle red` };
+  }
+
+  // Entry fills at the live price, so it must still be above the swing low
+  if (livePrice < lastLow * 1.002) {
+    console.log(`[SCAN] ${symbol} — live price fell to swing low`);
+    return { symbol, blocked: 'live price fell to swing low' };
   }
 
   const trailMode = getTrailMode(atrResult);
   console.log(`[SIGNAL] ✅ ${symbol} price=$${fp(price,symbol)} ema50=$${fp(ema50,symbol)} RSI=${rsi?.toFixed(1)} range=${(rangePos*100).toFixed(0)}% RSI✅ Green✅ Trail:${trailMode.label}`);
-  return { symbol, price, ema50, rsi, lastHigh, lastLow, prevHigh, prevLow, rangePos, trailMode, atrResult };
+  return { symbol, price: livePrice, ema50, rsi, lastHigh, lastLow, prevHigh, prevLow, rangePos, trailMode, atrResult };
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -588,19 +597,37 @@ async function monitorPositions() {
 // ══════════════════════════════════════════════════════════════════════════════
 // SCAN LOOP — runs every 15 minutes
 // ══════════════════════════════════════════════════════════════════════════════
-async function runScanLoop() {
-  console.log(`[SCAN] Starting — positions: ${positions.length}/${MAX_POSITIONS}`);
-  for (const symbol of PAIRS) {
-    if (positions.find(p => p.symbol === symbol)) continue;  // already in
-    if (positions.length >= MAX_POSITIONS) break;
-    try {
-      const signal = await scanPair(symbol);
-      if (signal) await enterPosition(signal);
-    } catch(e) {
-      console.error(`[SCAN] ${symbol} error:`, e.message);
-    }
-    await new Promise(r => setTimeout(r, 1500)); // small delay between pairs
+let scanning = false;   // stops manual and timed scans overlapping
+
+async function runScanLoop(report = false) {
+  if (scanning) {
+    if (report) await sendTelegram('⏳ A scan is already running. Try again shortly.');
+    return;
   }
+  scanning = true;
+  const results = [];
+  try {
+    console.log(`[SCAN] Starting — positions: ${positions.length}/${MAX_POSITIONS}`);
+    for (const symbol of PAIRS) {
+      const name = PAIR_CFG[symbol].label;
+      if (positions.find(p => p.symbol === symbol)) { results.push(`${name}: already in a position`); continue; }
+      if (positions.length >= MAX_POSITIONS) { results.push(`${name}: max positions reached`); continue; }
+      try {
+        const signal = await scanPair(symbol);
+        if (signal.blocked) {
+          results.push(`${name}: ❌ ${signal.blocked}`);
+        } else {
+          const pos = await enterPosition(signal);
+          results.push(`${name}: ${pos ? '✅ entered' : '⚠️ signal, but saving to Firestore failed'}`);
+        }
+      } catch(e) {
+        console.error(`[SCAN] ${symbol} error:`, e.message);
+        results.push(`${name}: ⚠️ error (${e.message})`);
+      }
+      await new Promise(r => setTimeout(r, 1500)); // small delay between pairs
+    }
+  } finally { scanning = false; }
+  if (report) await sendTelegram(`🔍 *Scan results*\n\n${results.join('\n')}`);
 }
 
 // ══════════════════════════════════════════════════════════════════════════════
@@ -703,7 +730,7 @@ async function handleCommand(text) {
   // ── /b2scan ───────────────────────────────────────────────────────────────
   if (cmd === '/b2scan') {
     await sendTelegram(`🔍 Manual scan triggered for BTC · ETH · SOL...`);
-    return runScanLoop();
+    return runScanLoop(true);
   }
 
   // ── /b2paper ──────────────────────────────────────────────────────────────
@@ -775,7 +802,7 @@ async function main() {
   await runScanLoop();
 
   // Scheduled loops
-  setInterval(runScanLoop,      SCAN_MS);
+  setInterval(() => runScanLoop(), SCAN_MS);
   setInterval(monitorPositions, MONITOR_MS);
 
   // Telegram polling loop (3-second cycle)
